@@ -1,0 +1,128 @@
+{
+  "description": "Current physical arm pose is captured as zero/home pose.",
+  "created_at_unix": 1779805696.6147332,
+  "steadywin": {
+    "20": {
+      "type": "steadywin",
+      "id": 20,
+      "zero_counts": -5342,
+      "zero_deg_raw": 147.5244140625,
+      "single": 6714,
+      "status": {
+        "voltage": 50.4,
+        "current": 0.0,
+        "temp": 32,
+        "mode": 0,
+        "fault": 0
+      },
+      "zero_mode": "software_zero_counts"
+    },
+    "21": {
+      "type": "steadywin",
+      "id": 21,
+      "zero_counts": -1886,
+      "zero_deg_raw": -41.4404296875,
+      "single": 14497,
+      "status": {
+        "voltage": 50.36,
+        "current": 0.0,
+        "temp": 32,
+        "mode": 0,
+        "fault": 0
+      },
+      "zero_mode": "software_zero_counts"
+    },
+    "22": {
+      "type": "steadywin",
+      "id": 22,
+      "zero_counts": 7455,
+      "zero_deg_raw": 163.80615234375,
+      "single": 7455,
+      "status": {
+        "voltage": 50.39,
+        "current": 0.02,
+        "temp": 32,
+        "mode": 0,
+        "fault": 0
+      },
+      "zero_mode": "software_zero_counts"
+    }
+  },
+  "damiao": {
+    "23": {
+      "type": "damiao",
+      "id": 23,
+      "mst_id_reg7": 23,
+      "esc_id_reg8": 23,
+      "ctrl_mode_reg10_before_zero": 1,
+      "zero_mode": "firmware_zero_fe",
+      "firmware_zero_set_now": true,
+      "session_zero_rad": 0.0,
+      "session_zero_deg": 0.0,
+      "posvel_can_id": 279,
+      "velocity_can_id": 535
+    },
+    "24": {
+      "type": "damiao",
+      "id": 24,
+      "mst_id_reg7": 24,
+      "esc_id_reg8": 24,
+      "ctrl_mode_reg10_before_zero": 3,
+      "zero_mode": "firmware_zero_fe",
+      "firmware_zero_set_now": true,
+      "session_zero_rad": 0.0,
+      "session_zero_deg": 0.0,
+      "posvel_can_id": 280,
+      "velocity_can_id": 536
+    },
+    "25": {
+      "type": "damiao",
+      "id": 25,
+      "mst_id_reg7": 0,
+      "esc_id_reg8": 25,
+      "ctrl_mode_reg10_before_zero": 1,
+      "zero_mode": "firmware_zero_fe",
+      "firmware_zero_set_now": true,
+      "session_zero_rad": 0.0,
+      "session_zero_deg": 0.0,
+      "posvel_can_id": 281,
+      "velocity_can_id": 537
+    }
+  },
+  "joints": {
+    "joint_1": {
+      "driver": "steadywin",
+      "motor_id": 20
+    },
+    "joint_2": {
+      "driver": "steadywin",
+      "motor_id": 21
+    },
+    "joint_3": {
+      "driver": "steadywin",
+      "motor_id": 22
+    },
+    "joint_4": {
+      "driver": "damiao",
+      "motor_id": 23
+    },
+    "joint_5": {
+      "driver": "damiao",
+      "motor_id": 24
+    },
+    "joint_6": {
+      "driver": "damiao",
+      "motor_id": 25
+    }
+  },
+  "control_defaults": {
+    "steadywin": {
+      "step_counts": 12,
+      "speed_deg_s": 50.0,
+      "ramp_counts": 120
+    },
+    "damiao": {
+      "posvel_speed_rad_s": 0.2
+    }
+  }
+}

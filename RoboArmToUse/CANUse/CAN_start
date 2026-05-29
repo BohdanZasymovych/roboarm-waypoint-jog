@@ -1,0 +1,41 @@
+#!/usr/bin/env bash
+set -e
+
+cd "$(dirname "$0")"
+
+if [ -f "$HOME/ros_can_venv/bin/activate" ]; then
+  source "$HOME/ros_can_venv/bin/activate"
+fi
+
+echo "CANUse path:"
+pwd
+
+echo
+echo "Checking files..."
+test -f tools_legacy/arm_6motor_group_nonblocking_control.py
+test -f robot_config/arm_zero_config_6motors.json
+
+echo
+echo "Checking CANable..."
+lsusb | grep -i -E '1d50|606f|can|openmoko' || {
+  echo "ERROR: CANable not visible in lsusb"
+  exit 1
+}
+
+BUS=$(lsusb | awk '/1d50:606f/ {print $2}' | head -1)
+DEV=$(lsusb | awk '/1d50:606f/ {print $4}' | tr -d ':' | head -1)
+
+if [ -z "$BUS" ] || [ -z "$DEV" ]; then
+  echo "ERROR: cannot resolve /dev/bus/usb path for CANable"
+  exit 1
+fi
+
+USB_PATH="/dev/bus/usb/$BUS/$DEV"
+echo "USB path: $USB_PATH"
+
+sudo chmod a+rw "$USB_PATH"
+ls -l "$USB_PATH"
+
+echo
+echo "Starting CAN bringup check..."
+PYTHONPATH="$PWD/tools_legacy" python can_bringup_check.py
