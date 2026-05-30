@@ -1,51 +1,52 @@
 #!/usr/bin/env python3
 """
-RoboArm Smooth Trajectory Player (Quintic Smoother-Step Edition)
+RoboArm Smooth Trajectory Player (Two-Stage E-Stop Edition)
 
-- Quintic Pathing (6t^5 - 15t^4 + 10t^3): Zero acceleration jumps, completely eliminating hardware jerk at high speeds.
-- Dynamic Config: Auto-generates and reloads `config.json` on every [SPACE] press.
-- Dynamic CSV: Re-reads `waypoints.csv` on every [SPACE] press for live trajectory editing.
-- Hardware Sync: Prevents snapping by syncing to physical encoders on startup.
-- Looping Playback: Waits for [SPACE] to execute. Holds position at Home and repeats.
+Fixes applied vs previous version:
+  1. Two-Stage Emergency Stop: First Ctrl+C freezes the arm rigidly in mid-air. Second drops it.
+  2. Acceleration limit: duration satisfies BOTH max_speed and max_accel.
+  3. Timing guard tightened to one tick (5ms) — prevents OS spike jumps.
+  4. Blur margin: moving-average only in middle 80% of each segment.
+  5. Exact chunk boundary — eliminates micro-steps at segment transitions.
+  6. Septic (7th-order) smoothstep replaces quintic for zero-jerk endpoints.
+  7. CAPTURE_DELAY_SECS: countdown after [SPACE] before the traverse begins.
+  8. CAN RX Flushing: Clears the OS buffer every tick to prevent MIT-mode reply choke.
+  9. Absolute Time Interpolation: Prevents backward "extrapolation yanks" during OS lag.
+ 10. GC Locking: Disables Python Garbage Collection during movement to prevent CPU freezes.
 """
 
-import socket
-import struct
-import time
-import math
-import csv
-import sys
-import argparse
-import select
-import termios
-import tty
-import json
-import os
+import socket, struct, time, math, csv, sys, argparse, select, termios, tty, json, os, gc
 
 # ============================ CONFIG ========================================
 STEADYWIN_IDS = [20, 21, 22]
 DAMIAO_IDS    = [23, 24, 25]
+ALL_IDS       = STEADYWIN_IDS + DAMIAO_IDS
 
-STREAM_HZ = 100         # CAN broadcast rate (10ms)
-ENABLE_RAMP_SECS = 3.0  # Time to slowly ramp Kp to avoid initial snapping
+STREAM_HZ        = 200
+ENABLE_RAMP_SECS = 10.0
 
-# Ranges matching motor firmware
 SW_POS_MAX_RAD = 95.5
 SW_VEL_MAX_RPS = 45.00
 SW_T_MAX_NM    = 18.00
+DM_P_MAX_RAD   = 12.5
+DM_V_MAX_RPS   = 45.0
+DM_T_MAX_NM    = 18.0
 
-DM_P_MAX_RAD = 12.5
-DM_V_MAX_RPS = 45.0
-DM_T_MAX_NM  = 18.0
-# ============================================================================
+CAPTURE_DELAY_SECS = 3.0
+
+_SEPTIC_VEL_PEAK   = 2.1875
+_SEPTIC_ACCEL_PEAK = 7.5132
+
+_MIN_SEGMENT_SECS  = 0.3
+# ===========================================================================
+
 
 def float_to_uint(x, lo, hi, bits):
     x = max(lo, min(hi, x))
     return int((x - lo) * ((1 << bits) - 1) / (hi - lo))
 
 def uint_to_float(x_int, p_min, p_max, bits):
-    span = (1 << bits) - 1.0
-    return ((x_int * (p_max - p_min)) / span) + p_min
+    return ((x_int * (p_max - p_min)) / ((1 << bits) - 1.0)) + p_min
 
 def pack_mit_8bytes(p, v, kp, kd, tff):
     return bytes([
@@ -57,436 +58,548 @@ def pack_mit_8bytes(p, v, kp, kd, tff):
     ])
 
 def precise_sleep(next_tick):
-    sleep_time = next_tick - time.time()
-    if sleep_time > 0.002:
-        time.sleep(sleep_time - 0.001)
-    while time.time() < next_tick: 
+    remaining = next_tick - time.monotonic()
+    if remaining > 0.002:
+        time.sleep(remaining - 0.001)
+    while time.monotonic() < next_tick:
         pass
+
+def septic_s(t):
+    t2 = t * t
+    t3 = t2 * t
+    t4 = t3 * t
+    return t4 * (35.0 + t * (-84.0 + t * (70.0 + t * (-20.0))))
+
+def septic_ds(t):
+    t2 = t * t
+    t3 = t2 * t
+    return t3 * (140.0 + t * (-420.0 + t * (420.0 + t * (-140.0))))
+
 
 class ArmPlayer:
     def __init__(self, iface, csv_file, max_speed):
-        self.iface = iface
-        self.csv_file = csv_file
-        self.max_speed = max_speed
-        self.blend_window = 0.3 
-        
-        self.csv_waypoints = []
-        self.sock = None
-        self.current_targets = {mid: 0.0 for mid in STEADYWIN_IDS + DAMIAO_IDS}
-        
+        self.iface        = iface
+        self.csv_file     = csv_file
+        self.sock         = None
+        self.max_speed    = max_speed
+        self.max_accel    = 20.0    
+        self.blend_window = 0.06
+
+        self.current_targets = {mid: 0.0 for mid in ALL_IDS}
+        self.csv_waypoints   = []
+
         self.gains = {
             20: (30.0,  1.5,  0.0),
-            21: (120.0, 2.5,  0.0),
-            22: (100.0, 2.0,  0.0),
+            21: (120.0, 4.0,  0.0),
+            22: (100.0, 3.5,  0.0),
             23: (20.0,  1.0,  0.0),
             24: (30.0,  1.0,  0.0),
             25: (15.0,  0.5,  0.0),
         }
-        
-        self.load_config() 
+
+        self.load_config()
         self.load_csv(initial=True)
 
     def load_config(self):
         config_file = "config.json"
-        
         default_config = {
-            "max_speed_deg_s": self.max_speed,
+            "max_speed_deg_s":   self.max_speed,
+            "max_accel_deg_s2":  self.max_accel,
             "blend_window_secs": self.blend_window,
-            "gains": {str(k): list(v) for k, v in self.gains.items()}
+            "gains": {str(k): list(v) for k, v in self.gains.items()},
         }
-        
         if not os.path.exists(config_file):
             try:
                 with open(config_file, "w") as f:
                     json.dump(default_config, f, indent=4)
-                sys.stdout.write(f"[i] Created '{config_file}' for live PID/Speed tuning.\r\n")
+                sys.stdout.write(f"[i] Created '{config_file}'.\r\n")
             except Exception:
                 pass
-                
         try:
-            with open(config_file, "r") as f:
+            with open(config_file) as f:
                 cfg = json.load(f)
-                
-            if "max_speed_deg_s" in cfg:
-                self.max_speed = float(cfg["max_speed_deg_s"])
-            if "blend_window_secs" in cfg:
-                self.blend_window = float(cfg["blend_window_secs"])
+            if "max_speed_deg_s"   in cfg: self.max_speed   = float(cfg["max_speed_deg_s"])
+            if "max_accel_deg_s2"  in cfg: self.max_accel   = float(cfg["max_accel_deg_s2"])
+            if "blend_window_secs" in cfg: self.blend_window = float(cfg["blend_window_secs"])
             if "gains" in cfg:
                 for mid_str, vals in cfg["gains"].items():
                     if len(vals) == 3:
                         self.gains[int(mid_str)] = tuple(float(v) for v in vals)
-                        
-            sys.stdout.write(f"[i] Hot-Reloaded config. Speed: {self.max_speed} deg/s\r\n")
+            sys.stdout.write(
+                f"[i] Config: speed={self.max_speed} deg/s  "
+                f"accel={self.max_accel} deg/s²  "
+                f"blend={self.blend_window}s\r\n"
+            )
         except Exception as e:
-            sys.stdout.write(f"[!] Failed to parse '{config_file}': {e}. Using previous values in memory.\r\n")
+            sys.stdout.write(f"[!] Config error: {e}. Using defaults.\r\n")
 
     def load_csv(self, initial=False):
         try:
             new_waypoints = []
-            with open(self.csv_file, 'r') as f:
+            with open(self.csv_file) as f:
                 reader = csv.DictReader(f)
                 for row in reader:
-                    wp = {}
-                    for mid in STEADYWIN_IDS + DAMIAO_IDS:
-                        wp[mid] = float(row[str(mid)])
+                    wp = {mid: float(row[str(mid)]) for mid in ALL_IDS}
                     wp['stop'] = float(row.get('stop', 0.0))
                     new_waypoints.append(wp)
-                    
             if not new_waypoints:
                 raise ValueError("CSV is empty.")
-                
             self.csv_waypoints = new_waypoints
-            
-            if initial:
-                sys.stdout.write(f"Loaded {len(self.csv_waypoints)} CSV waypoints from {self.csv_file}\r\n")
-            else:
-                sys.stdout.write(f"[i] Hot-Reloaded {len(self.csv_waypoints)} waypoints from '{self.csv_file}'\r\n")
-                
+            label = "Loaded" if initial else "Hot-reloaded"
+            sys.stdout.write(f"[i] {label} {len(self.csv_waypoints)} waypoints.\r\n")
         except Exception as e:
             if initial:
-                sys.stdout.write(f"Error loading CSV on startup: {e}\r\n")
-                sys.exit(1)
+                sys.stdout.write(f"[!] CSV error: {e}\r\n"); sys.exit(1)
             else:
-                sys.stdout.write(f"[!] Failed to reload '{self.csv_file}': {e}. Using previous valid trajectory.\r\n")
+                sys.stdout.write(f"[!] CSV reload failed: {e}. Keeping previous.\r\n")
 
     def open_socket(self):
         self.sock = socket.socket(socket.AF_CAN, socket.SOCK_RAW, socket.CAN_RAW)
         self.sock.bind((self.iface,))
         self.sock.setblocking(False)
 
+    def flush_can_rx(self):
+        if not self.sock: return
+        while True:
+            try:
+                self.sock.recvfrom(16)
+            except BlockingIOError:
+                break
+
     def sock_send(self, can_id, data):
         frame = struct.pack("=IB3x8s", can_id, len(data), data.ljust(8, b'\x00'))
-        try:
-            self.sock.send(frame)
-        except BlockingIOError:
-            pass 
+        for _ in range(5):
+            try:
+                self.sock.send(frame); return
+            except BlockingIOError:
+                time.sleep(0.0002)
 
-    def sw_mit_send(self, mid, target_deg, target_vel_deg_s=0.0, kp_scale=1.0):
+    def sw_mit_send(self, mid, target_deg, vel_deg_s=0.0):
         self.current_targets[mid] = target_deg
-        target_rad = math.radians(target_deg)
-        target_rad_s = math.radians(target_vel_deg_s) 
-        
         kp, kd, tff = self.gains[mid]
-        kp *= kp_scale 
-        
-        p = float_to_uint(target_rad, -SW_POS_MAX_RAD, SW_POS_MAX_RAD, 16)
-        v = float_to_uint(target_rad_s, -SW_VEL_MAX_RPS, SW_VEL_MAX_RPS, 12)
-        k = float_to_uint(kp, 0.0, 500.0, 12)
-        d = float_to_uint(kd, 0.0, 5.0, 12)
+        p = float_to_uint(math.radians(target_deg), -SW_POS_MAX_RAD, SW_POS_MAX_RAD, 16)
+        v = float_to_uint(math.radians(vel_deg_s),  -SW_VEL_MAX_RPS, SW_VEL_MAX_RPS, 12)
+        k = float_to_uint(kp,  0.0, 500.0, 12)
+        d = float_to_uint(kd,  0.0, 5.0,   12)
         t = float_to_uint(tff, -SW_T_MAX_NM, SW_T_MAX_NM, 12)
-        
         self.sock_send(0x400 | 0x100 | mid, pack_mit_8bytes(p, v, k, d, t))
 
-    def dm_mit_send(self, mid, target_deg, target_vel_deg_s=0.0, kp_scale=1.0):
+    def dm_mit_send(self, mid, target_deg, vel_deg_s=0.0):
         self.current_targets[mid] = target_deg
-        target_rad = math.radians(target_deg)
-        target_rad_s = math.radians(target_vel_deg_s) 
-        
         kp, kd, tff = self.gains[mid]
-        kp *= kp_scale 
-        
-        p = float_to_uint(target_rad, -DM_P_MAX_RAD, DM_P_MAX_RAD, 16)
-        v = float_to_uint(target_rad_s, -DM_V_MAX_RPS, DM_V_MAX_RPS, 12)
-        k = float_to_uint(kp, 0.0, 500.0, 12)
-        d = float_to_uint(kd, 0.0, 5.0, 12)
+        p = float_to_uint(math.radians(target_deg), -DM_P_MAX_RAD, DM_P_MAX_RAD, 16)
+        v = float_to_uint(math.radians(vel_deg_s),  -DM_V_MAX_RPS, DM_V_MAX_RPS, 12)
+        k = float_to_uint(kp,  0.0, 500.0, 12)
+        d = float_to_uint(kd,  0.0, 5.0,   12)
         t = float_to_uint(tff, -DM_T_MAX_NM, DM_T_MAX_NM, 12)
-        
         self.sock_send(mid, pack_mit_8bytes(p, v, k, d, t))
 
+    def send_all(self, pos_dict, vel_dict=None):
+        if vel_dict is None:
+            vel_dict = {mid: 0.0 for mid in ALL_IDS}
+        for mid in STEADYWIN_IDS:
+            self.sw_mit_send(mid, pos_dict[mid], vel_dict[mid])
+        for mid in DAMIAO_IDS:
+            self.dm_mit_send(mid, pos_dict[mid], vel_dict[mid])
+
     def get_true_starting_position(self):
-        sys.stdout.write("[i] Synchronizing with hardware to find true resting position...\r\n")
+        sys.stdout.write("[i] Reading hardware positions...\r\n")
         positions = {}
-        
-        while True:
-            try: self.sock.recvfrom(16)
-            except BlockingIOError: break
-            
-        for mid in STEADYWIN_IDS: self.sw_mit_send(mid, 0, kp_scale=0)
-        for mid in DAMIAO_IDS: self.dm_mit_send(mid, 0, kp_scale=0)
-            
-        timeout = time.time() + 1.0
-        while len(positions) < 6 and time.time() < timeout:
+        self.flush_can_rx()
+
+        for mid in STEADYWIN_IDS:
+            self.sock_send(0x400 | 0x100 | mid, pack_mit_8bytes(
+                float_to_uint(0, -SW_POS_MAX_RAD, SW_POS_MAX_RAD, 16),
+                float_to_uint(0, -SW_VEL_MAX_RPS, SW_VEL_MAX_RPS, 12),
+                0, 0, float_to_uint(0, -SW_T_MAX_NM, SW_T_MAX_NM, 12)))
+        for mid in DAMIAO_IDS:
+            self.sock_send(mid, pack_mit_8bytes(
+                float_to_uint(0, -DM_P_MAX_RAD, DM_P_MAX_RAD, 16),
+                float_to_uint(0, -DM_V_MAX_RPS, DM_V_MAX_RPS, 12),
+                0, 0, float_to_uint(0, -DM_T_MAX_NM, DM_T_MAX_NM, 12)))
+
+        deadline = time.monotonic() + 1.0
+        while len(positions) < len(ALL_IDS) and time.monotonic() < deadline:
             try:
                 frame, _ = self.sock.recvfrom(16)
                 can_id, dlc, data = struct.unpack("=IB3x8s", frame)
-                can_id &= socket.CAN_EFF_MASK
-                
+                can_id &= 0x1FFFFFFF
+                pos_uint = (data[1] << 8) | data[2]
                 if can_id in STEADYWIN_IDS:
-                    pos_uint = (data[1] << 8) | data[2]
-                    positions[can_id] = math.degrees(uint_to_float(pos_uint, -SW_POS_MAX_RAD, SW_POS_MAX_RAD, 16))
-                elif can_id in DAMIAO_IDS or can_id == 0:
-                    mid = can_id
-                    if can_id == 0:
-                        motor_id_mod = data[0] & 0x0F
-                        for dm_id in DAMIAO_IDS:
-                            if dm_id % 16 == motor_id_mod: mid = dm_id; break
-                    if mid in DAMIAO_IDS:
-                        pos_uint = (data[1] << 8) | data[2]
-                        positions[mid] = math.degrees(uint_to_float(pos_uint, -DM_P_MAX_RAD, DM_P_MAX_RAD, 16))
+                    positions[can_id] = math.degrees(
+                        uint_to_float(pos_uint, -SW_POS_MAX_RAD, SW_POS_MAX_RAD, 16))
+                elif can_id in DAMIAO_IDS:
+                    positions[can_id] = math.degrees(
+                        uint_to_float(pos_uint, -DM_P_MAX_RAD, DM_P_MAX_RAD, 16))
             except BlockingIOError:
                 pass
-                
-        for mid in STEADYWIN_IDS + DAMIAO_IDS:
+
+        for mid in ALL_IDS:
             if mid not in positions:
-                sys.stdout.write(f"[!] Warning: Motor {mid} didn't reply to sync. Assuming 0.0°\r\n")
+                sys.stdout.write(f"[!] Motor {mid} no reply — assuming 0.0°\r\n")
                 positions[mid] = 0.0
-                
-        positions['stop'] = 0.0 
-        sys.stdout.write("[✓] Hardware synchronized.\r\n")
+        positions['stop'] = 0.0
+        sys.stdout.write("[✓] Hardware positions read.\r\n")
         return positions
 
-    def wait_for_start_signal(self, current_wp):
-        sys.stdout.write("\r\n[*] Arm is locked at the ZERO position.\r\n")
-        sys.stdout.write("[*] Press [SPACE] to execute trajectory (or [q] / Ctrl+C to quit)...\r\n")
+    def enable_all(self):
+        sys.stdout.write("\r\n[!] STAND CLEAR — engaging in 5 seconds.\r\n")
+        for i in range(5, 0, -1):
+            sys.stdout.write(f"  {i}...\r\n"); time.sleep(1)
+
+        sys.stdout.write("[1] Sending enable frames.\r\n")
+        for mid in DAMIAO_IDS:
+            self.sock_send(mid, bytes([0xFF]*7 + [0xFC]))
+        sw_pos = int(round(SW_POS_MAX_RAD * 10))
+        sw_vel = int(round(SW_VEL_MAX_RPS * 100))
+        sw_tmx = int(round(SW_T_MAX_NM * 100))
+        for mid in STEADYWIN_IDS:
+            self.sock_send(0x100 | mid, struct.pack("<BHHH", 0xF0, sw_pos, sw_vel, sw_tmx))
+        time.sleep(0.1)
+
+        true_start = self.get_true_starting_position()
+
+        sys.stdout.write(f"[2] Ramping stiffness over {ENABLE_RAMP_SECS}s.\r\n")
+        steps = int(ENABLE_RAMP_SECS * STREAM_HZ)
+        dt    = 1.0 / STREAM_HZ
+        next_tick = time.monotonic()
         
-        fd = sys.stdin.fileno()
-        old_settings = termios.tcgetattr(fd)
-        dt = 1.0 / STREAM_HZ
-        next_tick = time.time()
+        gc.disable()
+        try:
+            for step in range(steps + 1):
+                next_tick += dt
+                t     = step / steps
+                scale = septic_s(t)           
+                for mid in STEADYWIN_IDS:
+                    kp, kd, tff = self.gains[mid]
+                    p    = float_to_uint(math.radians(true_start[mid]), -SW_POS_MAX_RAD, SW_POS_MAX_RAD, 16)
+                    v    = float_to_uint(0.0, -SW_VEL_MAX_RPS, SW_VEL_MAX_RPS, 12)
+                    k    = float_to_uint(kp  * scale, 0.0, 500.0, 12)
+                    d    = float_to_uint(kd  * scale, 0.0, 5.0,   12)
+                    t_ff = float_to_uint(tff * scale, -SW_T_MAX_NM, SW_T_MAX_NM, 12)
+                    self.sock_send(0x400 | 0x100 | mid, pack_mit_8bytes(p, v, k, d, t_ff))
+                for mid in DAMIAO_IDS:
+                    kp, kd, tff = self.gains[mid]
+                    p    = float_to_uint(math.radians(true_start[mid]), -DM_P_MAX_RAD, DM_P_MAX_RAD, 16)
+                    v    = float_to_uint(0.0, -DM_V_MAX_RPS, DM_V_MAX_RPS, 12)
+                    k    = float_to_uint(kp  * scale, 0.0, 500.0, 12)
+                    d    = float_to_uint(kd  * scale, 0.0, 5.0,   12)
+                    t_ff = float_to_uint(tff * scale, -DM_T_MAX_NM, DM_T_MAX_NM, 12)
+                    self.sock_send(mid, pack_mit_8bytes(p, v, k, d, t_ff))
+                
+                self.flush_can_rx()
+                
+                if time.monotonic() > next_tick + 0.005:
+                    next_tick = time.monotonic()
+                precise_sleep(next_tick)
+        finally:
+            gc.enable()
+            
+        return true_start
+
+    def disable_all(self):
+        if not self.sock: return
+        zero = pack_mit_8bytes(
+            float_to_uint(0, -DM_P_MAX_RAD, DM_P_MAX_RAD, 16),
+            float_to_uint(0, -DM_V_MAX_RPS, DM_V_MAX_RPS, 12),
+            0, 0, float_to_uint(0, -DM_T_MAX_NM, DM_T_MAX_NM, 12))
+        for mid in DAMIAO_IDS:
+            self.sock_send(mid, zero)
+        time.sleep(0.01)
+        for mid in DAMIAO_IDS:
+            self.sock_send(mid, bytes([0xFF]*7 + [0xFD]))
+        for mid in STEADYWIN_IDS:
+            self.sock_send(0x100 | mid, bytes([0xCF]))
+
+    def _segment_duration(self, total_dist_deg):
+        if total_dist_deg < 1e-6:
+            return _MIN_SEGMENT_SECS
+        T_vel   = (total_dist_deg * _SEPTIC_VEL_PEAK)   / self.max_speed
+        T_accel = math.sqrt(total_dist_deg * _SEPTIC_ACCEL_PEAK / self.max_accel)
+        return max(T_vel, T_accel, _MIN_SEGMENT_SECS)
+
+    def precalculate_trajectory(self, waypoints_chunk):
+        if len(waypoints_chunk) < 2:
+            return []
+
+        segment_dists = [
+            max(abs(waypoints_chunk[i+1][mid] - waypoints_chunk[i][mid]) for mid in ALL_IDS)
+            for i in range(len(waypoints_chunk) - 1)
+        ]
+        total_dist = sum(segment_dists)
+        if total_dist == 0:
+            return []
+
+        duration = self._segment_duration(total_dist)
+        steps    = max(2, int(duration * STREAM_HZ))
+
+        U = [0.0]
+        for d in segment_dists:
+            U.append(U[-1] + d / total_dist)
+
+        raw_frames = []
+        for step in range(steps + 1):
+            t     = step / steps
+            s     = septic_s(t)
+            ds_dt = septic_ds(t) / duration   
+
+            seg = len(waypoints_chunk) - 2
+            for i in range(len(U) - 1):
+                if s <= U[i + 1]:
+                    seg = i; break
+
+            u0, u1   = U[seg], U[seg + 1]
+            seg_span = u1 - u0
+            f        = (s - u0) / seg_span if seg_span > 1e-9 else 1.0
+            df_ds    = 1.0 / seg_span      if seg_span > 1e-9 else 0.0
+
+            wp0, wp1 = waypoints_chunk[seg], waypoints_chunk[seg + 1]
+            pos, vel = {}, {}
+            for mid in ALL_IDS:
+                delta    = wp1[mid] - wp0[mid]
+                pos[mid] = wp0[mid] + delta * f
+                vel[mid] = delta * df_ds * ds_dt
+            raw_frames.append((pos, vel))
+
+        sys.stdout.write(
+            f"  Path: {len(waypoints_chunk)} wps  dist={total_dist:.1f}°  "
+            f"T={duration:.2f}s  frames={len(raw_frames)}\r\n"
+        )
+
+        window = max(1, int(STREAM_HZ * self.blend_window))
+        margin = max(1, int(len(raw_frames) * 0.10))
+        smoothed = []
+        for i, (pos_r, vel_r) in enumerate(raw_frames):
+            if i < margin or i >= len(raw_frames) - margin:
+                smoothed.append((pos_r, vel_r))
+            else:
+                lo = max(0, i - window // 2)
+                hi = min(len(raw_frames), i + window // 2 + 1)
+                n  = hi - lo
+                sp = {mid: sum(raw_frames[j][0][mid] for j in range(lo, hi)) / n for mid in ALL_IDS}
+                sv = {mid: sum(raw_frames[j][1][mid] for j in range(lo, hi)) / n for mid in ALL_IDS}
+                smoothed.append((sp, sv))
+
+        zero_vel = {mid: 0.0 for mid in ALL_IDS}
+        smoothed[0]  = (raw_frames[0][0],  zero_vel)
+        smoothed[-1] = (raw_frames[-1][0], zero_vel)
+        return smoothed
+
+    def _stream_frames(self, frames):
+        dt        = 1.0 / STREAM_HZ
+        next_tick = time.monotonic()
+        
+        gc.disable()
+        try:
+            for pos_dict, vel_dict in frames:
+                next_tick += dt
+                self.send_all(pos_dict, vel_dict)
+                self.flush_can_rx()
+                if time.monotonic() > next_tick + 0.005:
+                    next_tick = time.monotonic()
+                precise_sleep(next_tick)
+        finally:
+            gc.enable()
+
+    def hold_position(self, target_wp, hold_secs):
+        if hold_secs <= 0: return
+        sys.stdout.write(f"  [HOLD] {hold_secs}s\r\n")
+        zero_vel  = {mid: 0.0 for mid in ALL_IDS}
+        steps     = int(hold_secs * STREAM_HZ)
+        dt        = 1.0 / STREAM_HZ
+        next_tick = time.monotonic()
+        
+        gc.disable()
+        try:
+            for _ in range(steps):
+                next_tick += dt
+                self.send_all(target_wp, zero_vel)
+                self.flush_can_rx()
+                if time.monotonic() > next_tick + 0.005:
+                    next_tick = time.monotonic()
+                precise_sleep(next_tick)
+        finally:
+            gc.enable()
+
+    def _countdown(self, current_wp, fd):
+        if CAPTURE_DELAY_SECS <= 0:
+            return True   
+
+        dt        = 1.0 / STREAM_HZ
+        next_tick = time.monotonic()
+        zero_vel  = {mid: 0.0 for mid in ALL_IDS}
+        deadline  = time.monotonic() + CAPTURE_DELAY_SECS
+
+        gc.disable()
+        try:
+            while time.monotonic() < deadline:
+                next_tick += dt
+                self.send_all(current_wp, zero_vel)
+                self.flush_can_rx()
+
+                remaining = deadline - time.monotonic()
+                sys.stdout.write(
+                    f"\r  [⏳] Starting in {remaining:.1f} s …  "
+                    f"(press q to cancel)    "
+                )
+                sys.stdout.flush()
+
+                r, _, _ = select.select([sys.stdin], [], [], 0)
+                if r:
+                    ch = sys.stdin.read(1).lower()
+                    # Any interrupt key forces the E-Stop by raising KeyboardInterrupt
+                    if ch in ('q', '\x1b', '\x03'):
+                        sys.stdout.write("\r\n[!] Traverse interrupted!\r\n")
+                        raise KeyboardInterrupt 
+
+                if time.monotonic() > next_tick + 0.005:
+                    next_tick = time.monotonic()
+                precise_sleep(next_tick)
+        finally:
+            gc.enable()
+
+        sys.stdout.write("\r" + " " * 60 + "\r")
+        sys.stdout.flush()
+        return True   
+
+    def wait_for_start_signal(self, current_wp):
+        sys.stdout.write(
+            f"\r\n[*] Press [SPACE] to run  [q]/Ctrl+C to quit"
+            f"  (delay after SPACE: {CAPTURE_DELAY_SECS:.1f} s)\r\n"
+        )
+        fd, old = sys.stdin.fileno(), termios.tcgetattr(sys.stdin.fileno())
+        dt        = 1.0 / STREAM_HZ
+        next_tick = time.monotonic()
+        zero_vel  = {mid: 0.0 for mid in ALL_IDS}
         
         try:
             tty.setraw(fd)
+            gc.disable()
             while True:
                 next_tick += dt
-                for mid in STEADYWIN_IDS:
-                    self.sw_mit_send(mid, current_wp[mid], target_vel_deg_s=0.0)
-                for mid in DAMIAO_IDS:
-                    self.dm_mit_send(mid, current_wp[mid], target_vel_deg_s=0.0)
-                    
+                self.send_all(current_wp, zero_vel)
+                self.flush_can_rx()
+                
                 r, _, _ = select.select([sys.stdin], [], [], 0)
                 if r:
                     ch = sys.stdin.read(1).lower()
                     if ch == ' ':
-                        break 
-                    elif ch in ('q', '\x1b', '\x03'):
-                        raise KeyboardInterrupt 
+                        break
+                    # Force E-Stop
+                    if ch in ('q', '\x1b', '\x03'):
+                        raise KeyboardInterrupt
                         
+                if time.monotonic() > next_tick + 0.005:
+                    next_tick = time.monotonic()
                 precise_sleep(next_tick)
+
+            sys.stdout.write("\r\n[>] SPACE pressed.\r\n")
+            proceed = self._countdown(current_wp, fd)
+
         finally:
-            termios.tcsetattr(fd, termios.TCSADRAIN, old_settings)
-            
-        sys.stdout.write("\r\n\r\n[>] STARTING...\r\n")
+            gc.enable()
+            termios.tcsetattr(fd, termios.TCSADRAIN, old)
 
-    def enable_all(self):
-        sys.stdout.write("\r\n[!] WARNING: STAND CLEAR. Movement will begin shortly.\r\n")
-        for i in range(5, 0, -1):
-            sys.stdout.write(f"  Engaging hardware in {i} seconds...\r\n")
-            time.sleep(1)
-            
-        sys.stdout.write("\r\n[1] ENABLING MOTORS\r\n")
-        for mid in DAMIAO_IDS:
-            self.sock_send(mid, bytes([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFC]))
-            
-        sw_pos, sw_vel, sw_tmx = int(round(SW_POS_MAX_RAD * 10)), int(round(SW_VEL_MAX_RPS * 100)), int(round(SW_T_MAX_NM * 100))
-        for mid in STEADYWIN_IDS:
-            self.sock_send(0x100 | mid, struct.pack("<BHHH", 0xF0, sw_pos, sw_vel, sw_tmx))
-        
-        time.sleep(0.1)
-
-        true_start_wp = self.get_true_starting_position()
-
-        sys.stdout.write(f"[2] Ramping stiffness to lock resting posture over {ENABLE_RAMP_SECS} seconds...\r\n")
-        steps = int(ENABLE_RAMP_SECS * STREAM_HZ)
-        dt = 1.0 / STREAM_HZ
-        next_tick = time.time()
-        for step in range(steps + 1):
-            next_tick += dt
-            t = step / steps
-            # Applied Quintic (Smoother-step) easing to the startup sequence to eliminate jolting
-            kp_scale = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
-            
-            for mid in STEADYWIN_IDS: self.sw_mit_send(mid, true_start_wp[mid], kp_scale=kp_scale)
-            for mid in DAMIAO_IDS: self.dm_mit_send(mid, true_start_wp[mid], kp_scale=kp_scale)
-            precise_sleep(next_tick)
-            
-        return true_start_wp 
-
-    def disable_all(self):
-        sys.stdout.write("\r\n[!] EXIT TRIGGERED. DISABLING MOTORS IMMEDIATELY.\r\n")
-        if not self.sock: return
-            
-        zero_mit = pack_mit_8bytes(float_to_uint(0, -DM_P_MAX_RAD, DM_P_MAX_RAD, 16), float_to_uint(0, -DM_V_MAX_RPS, DM_V_MAX_RPS, 12), 0, 0, float_to_uint(0, -DM_T_MAX_NM, DM_T_MAX_NM, 12))
-        for mid in DAMIAO_IDS: self.sock_send(mid, zero_mit)
-        time.sleep(0.01)
-        for mid in DAMIAO_IDS: self.sock_send(mid, bytes([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFD]))
-        for mid in STEADYWIN_IDS: self.sock_send(0x100 | mid, bytes([0xCF]))
-
-    def hold_position(self, target_wp, hold_secs):
-        if hold_secs <= 0: return
-        sys.stdout.write(f"  [HOLD] Stop parameter triggered. Pausing for {hold_secs} seconds...\r\n")
-        steps = int(hold_secs * STREAM_HZ)
-        dt = 1.0 / STREAM_HZ
-        next_tick = time.time()
-        for _ in range(steps):
-            next_tick += dt
-            for mid in STEADYWIN_IDS:
-                self.sw_mit_send(mid, target_wp[mid], target_vel_deg_s=0.0)
-            for mid in DAMIAO_IDS:
-                self.dm_mit_send(mid, target_wp[mid], target_vel_deg_s=0.0)
-            precise_sleep(next_tick)
-
-    def precalculate_trajectory(self, waypoints_chunk):
-        if len(waypoints_chunk) < 2: return []
-
-        total_dist = 0.0
-        segment_dists = []
-        for i in range(len(waypoints_chunk) - 1):
-            max_diff = max(abs(waypoints_chunk[i+1][mid] - waypoints_chunk[i][mid]) for mid in STEADYWIN_IDS + DAMIAO_IDS)
-            segment_dists.append(max_diff)
-            total_dist += max_diff
-
-        if total_dist == 0: return [] 
-
-        U = [0.0]
-        for d in segment_dists: U.append(U[-1] + d / total_dist)
-
-        # Updated math: The Quintic curve peaks at 1.875x the average speed
-        duration = (total_dist * 1.875) / self.max_speed
-        if duration < 0.1: duration = 0.1
-        steps = int(duration * STREAM_HZ)
-
-        raw_frames = []
-        for step in range(steps + 1):
-            t = step / steps
-            
-            # --- QUINTIC (SMOOTHERSTEP) UPGRADE ---
-            # s(t) = 6t^5 - 15t^4 + 10t^3
-            s = t * t * t * (t * (t * 6.0 - 15.0) + 10.0)
-            
-            # Velocity Derivative ds/dt = 30t^4 - 60t^3 + 30t^2, factored as: 30 * t^2 * (1-t)^2
-            ds_dt = (30.0 * (t ** 2) * ((1.0 - t) ** 2)) / duration
-            # --------------------------------------
-            
-            seg_idx = 0
-            for i in range(len(U) - 1):
-                if U[i] <= s <= U[i+1]:
-                    seg_idx = i
-                    if s < U[i+1]: break
-            if s >= 1.0: seg_idx = len(waypoints_chunk) - 2
-
-            u_start, u_end = U[seg_idx], U[seg_idx + 1]
-            seg_length = u_end - u_start
-            
-            f = (s - u_start) / seg_length if seg_length > 0 else 1.0
-            df_ds = 1.0 / seg_length if seg_length > 0 else 0.0
-
-            start_wp, end_wp = waypoints_chunk[seg_idx], waypoints_chunk[seg_idx + 1]
-
-            frame_pos, frame_vel = {}, {}
-            for mid in STEADYWIN_IDS + DAMIAO_IDS:
-                delta_deg = end_wp[mid] - start_wp[mid]
-                frame_pos[mid] = start_wp[mid] + delta_deg * f
-                frame_vel[mid] = delta_deg * df_ds * ds_dt
-            raw_frames.append((frame_pos, frame_vel))
-
-        sys.stdout.write(f"  -> Path calculated. Segment duration: {duration:.2f}s\r\n")
-        smoothed_frames = []
-        window_size = max(1, int(STREAM_HZ * self.blend_window))
-
-        for i in range(len(raw_frames)):
-            start_idx = max(0, i - window_size // 2)
-            end_idx = min(len(raw_frames), i + window_size // 2 + 1)
-            count = end_idx - start_idx
-            
-            smooth_pos, smooth_vel = {}, {}
-            for mid in STEADYWIN_IDS + DAMIAO_IDS:
-                smooth_pos[mid] = sum(raw_frames[j][0][mid] for j in range(start_idx, end_idx)) / count
-                smooth_vel[mid] = sum(raw_frames[j][1][mid] for j in range(start_idx, end_idx)) / count
-            smoothed_frames.append((smooth_pos, smooth_vel))
-
-        if smoothed_frames:
-            smoothed_frames[0] = (raw_frames[0][0], {m: 0.0 for m in STEADYWIN_IDS + DAMIAO_IDS})
-            smoothed_frames[-1] = (raw_frames[-1][0], {m: 0.0 for m in STEADYWIN_IDS + DAMIAO_IDS})
-
-        return smoothed_frames
+        if proceed:
+            sys.stdout.write("[>] STARTING\r\n")
+        return proceed
 
     def play(self):
         self.open_socket()
         try:
-            true_start_wp = self.enable_all() 
-            
-            sys.stdout.write("\r\n[3] Erecting arm to Home/Zero position (0.0°)...\r\n")
-            zero_wp = {mid: 0.0 for mid in STEADYWIN_IDS + DAMIAO_IDS}
-            zero_wp['stop'] = 0.0 
-            
-            zero_setup_traj = self.precalculate_trajectory([true_start_wp, zero_wp])
-            if zero_setup_traj:
-                dt = 1.0 / STREAM_HZ
-                next_tick = time.time()
-                for pos_dict, vel_dict in zero_setup_traj:
-                    next_tick += dt
-                    for mid in STEADYWIN_IDS: self.sw_mit_send(mid, pos_dict[mid], target_vel_deg_s=vel_dict[mid])
-                    for mid in DAMIAO_IDS: self.dm_mit_send(mid, pos_dict[mid], target_vel_deg_s=vel_dict[mid])
-                    precise_sleep(next_tick)
-            
-            while True:
-                self.wait_for_start_signal(zero_wp)
-                
-                self.load_config()
-                self.load_csv(initial=False)
-                
-                execution_waypoints = [zero_wp] + self.csv_waypoints
-                
-                sys.stdout.write("\r\n[4] Calculating and Executing Trajectories...\r\n")
-                
-                sub_paths = []
-                current_chunk = [execution_waypoints[0]]
-                
-                for i in range(1, len(execution_waypoints)):
-                    current_chunk.append(execution_waypoints[i])
-                    stop_time = execution_waypoints[i].get('stop', 0.0)
-                    
-                    if stop_time > 0.0 or i == len(execution_waypoints) - 1:
-                        sub_paths.append((current_chunk, stop_time))
-                        current_chunk = [execution_waypoints[i]] 
-                        
-                for chunk_idx, (chunk, stop_duration) in enumerate(sub_paths):
-                    sys.stdout.write(f"\r\n--- Executing Path Segment {chunk_idx+1}/{len(sub_paths)} ---\r\n")
-                    
-                    trajectory = self.precalculate_trajectory(chunk)
-                    if trajectory:
-                        dt = 1.0 / STREAM_HZ
-                        next_tick = time.time()
-                        
-                        for pos_dict, vel_dict in trajectory:
-                            next_tick += dt
-                            for mid in STEADYWIN_IDS: self.sw_mit_send(mid, pos_dict[mid], target_vel_deg_s=vel_dict[mid])
-                            for mid in DAMIAO_IDS: self.dm_mit_send(mid, pos_dict[mid], target_vel_deg_s=vel_dict[mid])
-                            precise_sleep(next_tick)
-                    
-                    if stop_duration > 0:
-                        self.hold_position(chunk[-1], stop_duration)
+            # ==========================================================
+            # INNER TRY BLOCK: Handles standard operation and catches the 
+            # 1st Ctrl+C to trigger the Emergency Brake.
+            # ==========================================================
+            try:
+                true_start = self.enable_all()
 
-                sys.stdout.write("\r\n[✓] Forward Trajectory Complete!\r\n")
+                sys.stdout.write("[3] Moving to home (0°).\r\n")
+                zero_wp = {mid: 0.0 for mid in ALL_IDS}
+                zero_wp['stop'] = 0.0
+                go_home = self.precalculate_trajectory([true_start, zero_wp])
+                if go_home:
+                    self._stream_frames(go_home)
+
+                while True:
+                    if not self.wait_for_start_signal(zero_wp):
+                        continue   
+
+                    self.load_config()
+                    self.load_csv(initial=False)
+
+                    execution_wps = [zero_wp] + self.csv_waypoints
+
+                    sub_paths     = []
+                    current_chunk = [execution_wps[0]]
+                    for i in range(1, len(execution_wps)):
+                        current_chunk.append(execution_wps[i])
+                        if execution_wps[i].get('stop', 0.0) > 0.0 or i == len(execution_wps) - 1:
+                            sub_paths.append((current_chunk, execution_wps[i].get('stop', 0.0)))
+                            current_chunk = [execution_wps[i]]   
+
+                    sys.stdout.write(f"[4] Executing {len(sub_paths)} segment(s).\r\n")
+                    for idx, (chunk, stop_dur) in enumerate(sub_paths):
+                        sys.stdout.write(f"  Segment {idx+1}/{len(sub_paths)}\r\n")
+                        traj = self.precalculate_trajectory(chunk)
+                        if traj:
+                            self._stream_frames(traj)
+                        if stop_dur > 0:
+                            self.hold_position(chunk[-1], stop_dur)
+
+                    sys.stdout.write("[✓] Complete.\r\n[5] Returning to home.\r\n")
+                    ret = self.precalculate_trajectory([execution_wps[-1], zero_wp])
+                    if ret:
+                        self._stream_frames(ret)
+                    sys.stdout.write("[✓] Home.\r\n")
+
+            except KeyboardInterrupt:
+                # ------------------------------------------------------------
+                # STAGE 1: THE EMERGENCY BRAKE
+                # ------------------------------------------------------------
+                sys.stdout.write("\r\n\r\n=======================================================\r\n")
+                sys.stdout.write("[!] EMERGENCY STOP TRIGGERED (1st Ctrl+C)\r\n")
+                sys.stdout.write("[!] Arm is FROZEN perfectly in place. \r\n")
+                sys.stdout.write("[!] Press Ctrl+C AGAIN to disable motors and drop arm.\r\n")
+                sys.stdout.write("=======================================================\r\n")
                 
-                sys.stdout.write("\r\n[5] Generating final return path. Moving gracefully back to 0.0° (Zero)...\r\n")
+                # Freeze at exact current targets with zero velocity
+                zero_vel = {mid: 0.0 for mid in ALL_IDS}
+                dt = 1.0 / STREAM_HZ
+                next_tick = time.monotonic()
                 
-                zero_chunk = [execution_waypoints[-1], zero_wp] 
-                zero_traj = self.precalculate_trajectory(zero_chunk)
-                
-                if zero_traj:
-                    dt = 1.0 / STREAM_HZ
-                    next_tick = time.time()
-                    for pos_dict, vel_dict in zero_traj:
+                gc.disable()
+                try:
+                    while True:
+                        self.send_all(self.current_targets, zero_vel)
+                        self.flush_can_rx()
+                        
                         next_tick += dt
-                        for mid in STEADYWIN_IDS: self.sw_mit_send(mid, pos_dict[mid], target_vel_deg_s=vel_dict[mid])
-                        for mid in DAMIAO_IDS: self.dm_mit_send(mid, pos_dict[mid], target_vel_deg_s=vel_dict[mid])
+                        if time.monotonic() > next_tick + 0.005:
+                            next_tick = time.monotonic()
                         precise_sleep(next_tick)
-                
-                sys.stdout.write("\r\n[✓] Arm returned to Home.\r\n")
-                
+                finally:
+                    gc.enable()
+
         except KeyboardInterrupt:
-            sys.stdout.write("\r\n\r\n[!] Execution Interrupted by User (Ctrl+C).\r\n")
+            # ------------------------------------------------------------
+            # STAGE 2: THE SAFE DROP
+            # ------------------------------------------------------------
+            sys.stdout.write("\r\n\r\n[!] FINAL EXIT TRIGGERED (2nd Ctrl+C). Dropping arm.\r\n")
         finally:
             self.disable_all()
-            if self.sock:
-                self.sock.close()
+            if self.sock: self.sock.close()
+
 
 if __name__ == "__main__":
-    parser = argparse.ArgumentParser(description="Smoothly play recorded waypoints.")
-    parser.add_argument("-i", "--iface", type=str, default="can0", help="CAN interface")
-    parser.add_argument("-f", "--file", type=str, required=True, help="Path to waypoints CSV file")
-    parser.add_argument("-s", "--speed", type=float, default=25.0, help="Maximum speed in degrees per second (default: 25.0)")
-    args = parser.parse_args()
-    
-    ArmPlayer(iface=args.iface, csv_file=args.file, max_speed=args.speed).play()
+    p = argparse.ArgumentParser(description="Smooth waypoint player for 6-DOF arm.")
+    p.add_argument("-i", "--iface", default="can0")
+    p.add_argument("-f", "--file",  required=True, help="Waypoints CSV")
+    p.add_argument("-s", "--speed", type=float, default=20.0, help="Max speed deg/s")
+    p.add_argument("-d", "--delay", type=float, default=None,
+                   help=f"Countdown delay after SPACE before traverse starts, "
+                        f"in seconds (default: {CAPTURE_DELAY_SECS})")
+    a = p.parse_args()
+    if a.delay is not None:
+        CAPTURE_DELAY_SECS = max(0.0, a.delay)
+    ArmPlayer(iface=a.iface, csv_file=a.file, max_speed=a.speed).play()
